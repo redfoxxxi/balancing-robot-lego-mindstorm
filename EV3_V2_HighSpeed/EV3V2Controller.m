@@ -14,13 +14,14 @@ assert(c.period>=0.05 && c.maxReadTime>0 && c.maxReadTime<c.maxGap && c.maxGap<0
 assert(any(c.lineSign==[-1 1]),'lineSign must be +1 or -1.');
 
 clock=tic; active=false; closing=false;
-state=[]; runStart=0; lastUpdate=NaN; lastRead=NaN; lastSend=NaN;
-rwin=[]; modeNames={'obstacle','follow','line'};
+state=[]; runUsed=0; runCounting=false; lastUpdate=NaN; lastColorRead=NaN; lastSend=NaN;
+rwin=[]; modeNames={'obstacle','follow','follow-proportional','line','obstacle-proportional'};
 initialMode=find(strcmp(modeNames,char(c.initialMode)),1);
 if isempty(initialMode), initialMode=2; end
-% Recovery is independent of the motion controller. Never auto-arm.
-fault=false; paused=false; validStreak=0; retryAt=0; lastFault='';
-requiredSamples=3; retryDelay=0.6;
+% Missing measurements are a wait state, NOT a transport fault.
+% Hard communication/timing faults still disarm; never auto-arm after those.
+sensorReady=false; fault=false; paused=false; retryAt=0; lastFault='';
+retryDelay=0.6;
 % MATLAB classic figure colors (compatible with R2020b).
 bg=[0.065 0.083 0.115]; surface=[0.115 0.145 0.19];
 inputBg=[0.17 0.215 0.28]; fg=[0.93 0.95 0.98];
@@ -34,7 +35,7 @@ h=label([20 638 600 30],'EV3 V2 HS  |  Experimental control',20); set(h,'FontWei
 connectionLabel=label([650 638 290 30],'WAITING FOR SENSOR',12);
 set(connectionLabel,'HorizontalAlignment','right','ForegroundColor',amber,'FontWeight','bold','Tag','EV3V2Connection');
 label([20 599 105 27],'Operating mode',11);
-modeBox=uicontrol(f,'Style','popupmenu','String',{'Obstacle stop','Object following (forward / backward)','Line following'}, ...
+modeBox=uicontrol(f,'Style','popupmenu','String',{'Obstacle stop - fixed speed','Object following - fixed speed','Object following - proportional','Line following','Obstacle stop - proportional'}, ...
     'Value',initialMode,'Position',[143 600 797 29],'FontSize',11,'Callback',@changeMode, ...
     'BackgroundColor',inputBg,'ForegroundColor',fg,'Tag','EV3V2Mode');
 distanceLabel=label([20 547 450 40],'Distance: -- cm',17);
@@ -43,15 +44,15 @@ set([distanceLabel reflectionLabel],'BackgroundColor',surface,'ForegroundColor',
 h=label([20 510 450 27],'DISTANCE & FOLLOWING',11); set(h,'ForegroundColor',muted,'FontWeight','bold');
 h=label([490 510 450 27],'MOTION & STEERING',11); set(h,'ForegroundColor',muted,'FontWeight','bold');
 % Controls remain available during recovery and while armed.
-addSetting('targetCm','Target distance (cm)',5,200,1,20,478,{'follow'});
-addSetting('followKp','Distance gain (Kp)',0,15,0.1,20,441,{'follow','obstacle'});
-addSetting('distanceDeadband','Deadband (cm)',0,15,0.5,20,404,{'follow'});
-addSetting('followMinSpeed','Min. moving speed',0,limits.maxSpeed,1,20,367,{'follow'});
-addSetting('followSteer','Manual steering trim',-30,30,1,20,330,{'follow'});
-addSetting('stopCm','Obstacle stop (cm)',10,150,1,20,293,{'obstacle','line'});
+addSetting('targetCm','Target distance (cm)',5,200,1,20,478,{'follow','follow-proportional'});
+addSetting('followKp','Distance gain (Kp)',0,15,0.1,20,441,{'follow-proportional','obstacle-proportional'});
+addSetting('distanceDeadband','Deadband (cm)',0,15,0.5,20,404,{'follow','follow-proportional'});
+addSetting('followMinSpeed','Min. moving speed',0,limits.maxSpeed,1,20,367,{'follow-proportional'});
+addSetting('followSteer','Manual steering trim',-30,30,1,20,330,{'follow','follow-proportional'});
+addSetting('stopCm','Obstacle stop (cm)',10,150,1,20,293,{'obstacle','obstacle-proportional','line'});
 addSetting('maxSpeed','Speed limit',0,limits.maxSpeed,1,490,478,modeNames);
-addSetting('maxSteer','Steering limit',0,30,1,490,441,{'follow','line'});
-addSetting('runSeconds','Run limit (s)',1,120,1,490,404,modeNames);
+addSetting('maxSteer','Steering limit',0,30,1,490,441,{'follow','follow-proportional','line'});
+addSetting('runSeconds','Valid run time (s)',1,120,1,490,404,modeNames);
 addSetting('lineSpeed','Line speed',0,limits.maxSpeed,1,490,367,{'line'});
 addSetting('lineKp','Line gain Kp',0,30,0.5,490,330,{'line'});
 addSetting('lineKd','Line gain Kd',0,5,0.1,490,293,{'line'});
@@ -122,8 +123,8 @@ end
         if strcmp(field,'lineKp') || strcmp(field,'lineKd'), state=[]; end
     end
     function tf=canArm()
-        tf=~active && ~fault && ~paused && validStreak>=requiredSamples && ...
-            isfinite(lastRead) && toc(clock)-lastRead<=c.maxGap;
+        % A healthy transport may be armed before a sensor sees a target.
+        tf=~active && ~fault && ~paused;
     end
     function refreshControls()
         if closing || ~isgraphics(f), return; end
@@ -135,23 +136,36 @@ end
             set([a.slider a.edit],'Enable',onOff(enabled));
             if enabled, set(a.label,'ForegroundColor',fg); else, set(a.label,'ForegroundColor',muted); end
         end
+        if strcmp(m,'follow')
+            set(controls.maxSpeed.label,'String','Reaction speed');
+            set(controls.followSteer.label,'String','Reaction steering');
+        elseif strcmp(m,'obstacle')
+            set(controls.maxSpeed.label,'String','Approach speed');
+            set(controls.followSteer.label,'String','Manual steering trim');
+        else
+            set(controls.maxSpeed.label,'String','Speed limit');
+            set(controls.followSteer.label,'String','Manual steering trim');
+        end
         lineSelected=~active && strcmp(m,'line');
         % Guard and mode selection stay available even when sonar is faulty.
         set([dirButton guardBox],'Enable',onOff(lineSelected));
-        set([blackButton whiteButton],'Enable',onOff(lineSelected && ~fault && numel(rwin)>=5));
+        set([blackButton whiteButton],'Enable',onOff(lineSelected && ~fault && numel(rwin)>=5 && ...
+            isfinite(lastColorRead) && toc(clock)-lastColorRead<=c.maxGap));
         set(startButton,'Enable',onOff(canArm()));
         set(modeBox,'Enable',onOff(~active));
         set(retryButton,'Enable',onOff(~active));
-        if active
-            set(connectionLabel,'String','ARMED / MOVING','ForegroundColor',green);
+        if active && sensorReady
+            set(connectionLabel,'String','ARMED / ACTIVE','ForegroundColor',green);
+        elseif active
+            set(connectionLabel,'String','ARMED / WAITING','ForegroundColor',amber);
         elseif paused
             set(connectionLabel,'String','USB / READ PAUSED','ForegroundColor',red);
         elseif fault
-            set(connectionLabel,'String','SENSOR RECOVERY','ForegroundColor',amber);
-        elseif canArm()
+            set(connectionLabel,'String','TIMING RECOVERY','ForegroundColor',amber);
+        elseif sensorReady
             set(connectionLabel,'String','READY / DISARMED','ForegroundColor',green);
         else
-            set(connectionLabel,'String','WAITING FOR SENSOR','ForegroundColor',amber);
+            set(connectionLabel,'String','DISARMED / WAITING','ForegroundColor',amber);
         end
     end
     function s=onOff(tf)
@@ -186,9 +200,9 @@ end
     end
     function restartAcquisition(reason)
         % Clear stale measurements, but never automatically resume a run.
-        active=false; state=[]; lastSend=NaN;
-        fault=false; paused=false; validStreak=0; retryAt=0;
-        lastRead=NaN; lastUpdate=NaN; rwin=[]; lastFault='';
+        active=false; state=[]; lastSend=NaN; runCounting=false;
+        fault=false; paused=false; sensorReady=false; retryAt=0;
+        lastColorRead=NaN; lastUpdate=NaN; rwin=[]; lastFault='';
         set(faultLabel,'String','');
         [ok,msg]=sendZero();
         if ~ok
@@ -207,7 +221,8 @@ end
     function captureBlack(~,~), capture(true); end
     function captureWhite(~,~), capture(false); end
     function capture(isBlack)
-        if fault || active || ~strcmp(selectedMode(),'line') || numel(rwin)<5 || toc(clock)-lastRead>c.maxGap
+        if fault || active || ~strcmp(selectedMode(),'line') || numel(rwin)<5 || ...
+                ~isfinite(lastColorRead) || toc(clock)-lastColorRead>c.maxGap
             setStatus('Disarm and wait for five fresh line readings.',amber); return
         end
         if isBlack, c.black=median(rwin); else, c.white=median(rwin); end
@@ -216,14 +231,18 @@ end
     end
     function startRun(~,~)
         if ~canArm()
-            setStatus('Wait for three fresh valid sensor measurements before starting.',amber); return
+            setStatus('Resolve USB or timing fault before starting.',amber); return
         end
         if strcmp(selectedMode(),'line') && (~isfinite(c.black) || ~isfinite(c.white) || c.white-c.black<10)
             setStatus('Calibrate: white must be at least 10% brighter than black.',amber); return
         end
-        state=[]; runStart=toc(clock); lastSend=runStart; active=true;
+        % Arm with zero references; only the next fresh reading may start motion.
+        [ok,msg]=sendZero();
+        if ~ok, enterFault(['USB zero write failed: ' msg],true,false); return; end
+        state=[]; runUsed=0; runCounting=false; lastSend=toc(clock); lastUpdate=NaN; active=true;
+        sensorReady=false;
         refreshControls();
-        setStatus('Autonomous control armed',green);
+        setStatus('Armed - waiting for fresh sensor data',amber);
     end
     function stopRun(~,~)
         disarm('Disarmed - balancing requested');
@@ -240,7 +259,7 @@ end
         end
     end
     function disarm(msg)
-        active=false; state=[]; lastSend=NaN;
+        active=false; state=[]; lastSend=NaN; runCounting=false;
         [ok,writeMsg]=sendZero();
         if ~ok
             enterFault(['USB zero write failed: ' writeMsg],true,false); return
@@ -248,16 +267,16 @@ end
         refreshControls();
         if fault
             if paused, setStatus('Disarmed - read paused; press RETRY SENSOR',amber);
-            else, setStatus('Disarmed - waiting for sensor recovery',amber); end
+            else, setStatus('Disarmed - timing recovery',amber); end
         else
             setStatus(msg,cyan);
         end
     end
     function enterFault(msg,pauseRead,requestZero)
-        % Sensor trouble is a motion interlock, not a GUI lock.
+        % Hard transport/timing failure: disarm and never resume automatically.
         wasActive=active; wasFault=fault;
-        active=false; state=[]; lastSend=NaN; lastRead=NaN;
-        lastUpdate=NaN; rwin=[]; validStreak=0;
+        active=false; state=[]; lastSend=NaN; lastColorRead=NaN; runCounting=false;
+        lastUpdate=NaN; rwin=[]; sensorReady=false;
         fault=true; paused=pauseRead; retryAt=toc(clock)+retryDelay;
         if requestZero && (wasActive || ~wasFault)
             [ok,writeMsg]=sendZero();
@@ -282,7 +301,7 @@ end
         if paused
             setStatus('Stopped - check USB / sensor, then press RETRY SENSOR',red);
         else
-            setStatus('Stopped - retrying sensor automatically; motion disarmed',amber);
+            setStatus('Stopped - retrying timing automatically; motion disarmed',amber);
         end
         refreshControls();
     end
@@ -290,88 +309,124 @@ end
         if closing || paused || toc(clock)<retryAt, return; end
         try
             nowT=toc(clock);
-            if active && nowT-runStart>=c.runSeconds
+            % Charge only time for which the preceding command had valid data.
+            % Waiting for a sensor does not consume the adjustable run limit.
+            if active && runCounting && runUsed+nowT-lastSend>=c.runSeconds
                 disarm('Run limit reached - stopped'); return
             end
             if active && nowT-lastSend>c.maxGap
                 enterFault('Control update gap exceeded limit.',false,true); return
             end
             m=selectedMode();
-            sonarNeeded=~strcmp(m,'line') || c.lineGuard;
             if strcmp(m,'line')
                 if c.lineGuard, which='both'; else, which='color'; end
             else
                 which='sonar';
             end
-            [s,rtt]=ev3V2Read(io,c,which);
+            % A correctly framed reply with an invalid/missing sensor is not
+            % a USB failure. Keep the timer and user arming state alive.
+            sensorMsg=''; readClock=tic;
+            try
+                [s,rtt]=ev3V2Read(io,c,which);
+            catch ME
+                if ~strcmp(ME.identifier,'EV3:V2Sensor'), rethrow(ME); end
+                s=struct('distance',NaN,'reflectance',NaN);
+                rtt=toc(readClock);
+                sensorMsg=ME.message;
+            end
             nowT=toc(clock);
             if isnan(lastUpdate), dt=c.period; else, dt=nowT-lastUpdate; end
             lastUpdate=nowT;
-            if strcmp(m,'follow')
-                set(distanceLabel,'String',sprintf('Distance: %.1f / %.1f cm',s.distance,c.targetCm));
-                if s.distance>=254.9
-                    set(reflectionLabel,'String','No valid echo');
-                else
-                    set(reflectionLabel,'String',sprintf('Distance error: %+.1f cm',s.distance-c.targetCm));
-                end
-            else
-                if isfinite(s.distance), set(distanceLabel,'String',sprintf('Distance: %.1f cm',s.distance));
-                else, set(distanceLabel,'String','Ultrasonic guard off'); end
-                if isfinite(s.reflectance), set(reflectionLabel,'String',sprintf('Reflection: %.1f %%',s.reflectance));
-                else, set(reflectionLabel,'String',''); end
-            end
             set(rateLabel,'String',sprintf('Update: %.1f Hz    USB request/reply: %.0f ms',1/max(dt,eps),1000*rtt));
+            % Sensor waiting does not relax timing or transport protections.
             if rtt>c.maxReadTime
                 enterFault(sprintf('Slow sensor response (%.0f ms).',1000*rtt),false,true); return
-            end
-            if active && nowT-runStart>=c.runSeconds
-                disarm('Run limit reached - stopped'); return
             end
             if active && (nowT-lastSend>c.maxGap || dt>c.maxGap)
                 enterFault('Control update too slow.',false,true); return
             end
-            if sonarNeeded && (~isfinite(s.distance) || s.distance<0 || s.distance>=254.9)
-                enterFault('Ultrasonic: no valid echo. Put a detectable target in front.',false,true); return
+            if active && runCounting
+                runUsed=runUsed+nowT-lastSend;
             end
-            % A recovered reading can only unlock Start after three fresh samples.
-            if ~isfinite(lastRead) || nowT-lastRead>c.maxGap, validStreak=0; end
-            lastRead=nowT;
-            previousStreak=validStreak;
-            validStreak=min(requiredSamples,validStreak+1);
-            if isfinite(s.reflectance)
+            if active && runUsed>=c.runSeconds
+                disarm('Run limit reached - stopped'); return
+            end
+            [ready,reason]=ev3V2SensorStatus(m,s,c);
+            if ~isempty(sensorMsg), ready=false; reason=sensorMsg; end
+            wasReady=sensorReady; recovered=fault; sensorReady=ready;
+            % Calibration can use a valid color measurement even without echo.
+            if isfinite(s.reflectance) && s.reflectance>=0 && s.reflectance<=100
+                if ~isfinite(lastColorRead) || nowT-lastColorRead>c.maxGap, rwin=[]; end
+                lastColorRead=nowT;
                 rwin=[rwin s.reflectance];
                 rwin=rwin(max(1,numel(rwin)-4):end);
+            else
+                lastColorRead=NaN; rwin=[];
             end
-            if fault && validStreak>=requiredSamples
-                % Confirm a zero write before recovery; do not send motion.
+            if ready
+                if any(strcmp(m,{'follow','follow-proportional'}))
+                    set(distanceLabel,'String',sprintf('Distance: %.1f / %.1f cm',s.distance,c.targetCm));
+                    set(reflectionLabel,'String',sprintf('Distance error: %+.1f cm',s.distance-c.targetCm));
+                elseif any(strcmp(m,{'obstacle','obstacle-proportional'}))
+                    set(distanceLabel,'String',sprintf('Distance: %.1f cm',s.distance));
+                    set(reflectionLabel,'String',sprintf('Stop distance: %.1f cm',c.stopCm));
+                else
+                    if isfinite(s.distance), set(distanceLabel,'String',sprintf('Distance: %.1f cm',s.distance));
+                    else, set(distanceLabel,'String','Ultrasonic guard off'); end
+                    set(reflectionLabel,'String',sprintf('Reflection: %.1f %%',s.reflectance));
+                end
+                set(faultLabel,'String','');
+            else
+                % Never use stale measurements or a stale line derivative.
+                state=[];
+                set(distanceLabel,'String','Sensor: waiting for valid data');
+                set(reflectionLabel,'String','No motion reference');
+                shown=reason;
+                if numel(shown)>145, shown=[shown(1:142) '...']; end
+                set(faultLabel,'String',shown,'ForegroundColor',amber);
+            end
+            if fault
+                % A timely, correctly framed response (even with no target)
+                % plus a successful zero write proves recovery of transport.
+                % Hard-fault recovery always leaves the robot DISARMED.
                 [ok,msg]=sendZero();
                 if ~ok, enterFault(['USB zero write failed: ' msg],true,false); return; end
                 fault=false; paused=false; lastFault='';
-                set(faultLabel,'String','Sensor recovered. Press Start to resume.');
-                setStatus('Sensor recovered - disarmed',green);
-            elseif fault || validStreak<requiredSamples
-                setStatus(sprintf('Waiting for valid sensor readings (%d/%d)',validStreak,requiredSamples),amber);
-            elseif ~active && previousStreak<requiredSamples
-                setStatus('Ready - press Start to move',green);
             end
-            refreshControls();
-            if ~active, return; end
-            [speed,steer,state,msg,done]=ev3V2Step(m,s,c,state,dt);
-            if done, disarm(msg); return; end
+            if ~active
+                if ready
+                    % Keep explicit stop/obstacle status when still disarmed.
+                    if ~wasReady || recovered
+                        setStatus('Ready - press Start to move',green);
+                    end
+                else
+                    setStatus('Disarmed - waiting for valid sensor data; Start available',amber);
+                end
+                refreshControls(); return
+            end
+            if ready
+                [speed,steer,state,msg,done]=ev3V2Step(m,s,c,state,dt);
+                if done, disarm(msg); return; end
+            else
+                % Repeat both zero references at the normal cadence while armed.
+                % Fresh valid input will resume operation without another Start.
+                speed=0; steer=0; msg='Armed - waiting for sensor; balancing';
+            end
             ev3V1Send(io,speed,steer,c.includeNull);
-            lastSend=toc(clock);
-            if lastSend-lastRead>c.maxGap
+            sentT=toc(clock);
+            if runCounting, runUsed=runUsed+sentT-nowT; end
+            if sentT-nowT>c.maxGap || sentT-lastSend>c.maxGap
                 enterFault('USB send too slow.',false,true); return
             end
-            set(commandLabel,'String',sprintf('Speed ref: %.1f / %.0f    |    Steer ref: %.1f / %.0f    |    %.1f s remaining', ...
-                speed,c.maxSpeed,steer,c.maxSteer,max(0,c.runSeconds-(lastSend-runStart))));
-            setStatus(msg,green);
+            lastSend=sentT; runCounting=ready;
+            set(commandLabel,'String',sprintf('Speed ref: %.1f / %.0f    |    Steer ref: %.1f / %.0f    |    %.1f s valid run left', ...
+                speed,c.maxSpeed,steer,c.maxSteer,max(0,c.runSeconds-runUsed)));
+            if ready, setStatus(msg,green); else, setStatus(msg,amber); end
+            refreshControls();
         catch ME
-            % Known invalid/wrong sensor readings can recover automatically.
-            % Protocol mismatch, read/write exception, or software fault:
-            % pause polling so a blocking transport is not called endlessly.
-            sensorFault=strcmp(ME.identifier,'EV3:V2Sensor');
-            enterFault(ME.message,~sensorFault,true);
+            % All remaining read/write/protocol or software errors are hard
+            % faults. They require a deliberate retry/re-arm, not auto-motion.
+            enterFault(ME.message,true,true);
         end
     end
     function timerFault(~,~)

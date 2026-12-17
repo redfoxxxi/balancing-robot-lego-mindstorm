@@ -8,10 +8,26 @@ classdef EV3V2MockIO < handle
         SignedBytes = false
         ReportPrefix = false
         StaleReplies = 0
+        LastSpeed = 0
+        LastSteer = 0
+        ZeroWrites = 0
     end
     methods
         function write(obj,p)
             obj.LastPacket=uint8(p(:).');
+            % Monitor actual outgoing V1 mailbox references during mock GUI tests.
+            b=obj.LastPacket;
+            if numel(b)>=19 && b(5)==129 && b(6)==158
+                name=char(b(8:15)); payload=b(end-3:end);
+                [~,~,e]=computer; if e=='B', payload=fliplr(payload); end
+                value=double(typecast(payload,'single'));
+                if strcmp(name,'V1_SPEED')
+                    obj.LastSpeed=value;
+                    if value==0, obj.ZeroWrites=obj.ZeroWrites+1; end
+                elseif strcmp(name,'V1_STEER')
+                    obj.LastSteer=value;
+                end
+            end
         end
         function b=read(obj)
             p=obj.LastPacket;

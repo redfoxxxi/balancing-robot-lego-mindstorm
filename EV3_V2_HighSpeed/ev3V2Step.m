@@ -10,24 +10,45 @@ if ~isfinite(dt) || dt<=0 || dt>c.maxGap
     done=true; status='Timing fault'; return
 end
 mode=lower(char(mode));
-needSonar=strcmp(mode,'obstacle') || strcmp(mode,'follow') || (strcmp(mode,'line') && c.lineGuard);
+isFollow=any(strcmp(mode,{'follow','follow-proportional'}));
+isObstacle=any(strcmp(mode,{'obstacle','obstacle-proportional'}));
+needSonar=isObstacle || isFollow || (strcmp(mode,'line') && c.lineGuard);
+[ready,reason]=ev3V2SensorStatus(mode,s,c);
+if ~ready
+    state=[]; status=reason; return % Zero references, keep armed.
+end
 if needSonar
-    d=s.distance;
-    if ~isfinite(d) || d<0 || d>=254.9
-        done=true; status='No valid ultrasonic echo - stopped'; return
-    end
-    if ~strcmp(mode,'follow') && d<=c.stopCm
+    if ~isFollow && s.distance<=c.stopCm
         done=true; status='Obstacle / too close - stopped'; return
     end
 end
 switch mode
     case 'obstacle'
+        % Constant approach reference, zero and disarm at the threshold above.
+        speed=c.maxSpeed;
+        status='Fixed-speed obstacle approach';
+    case 'obstacle-proportional'
+        % Previous distance-dependent approach remains available.
         speed=min(c.maxSpeed, max(0,c.followKp*(s.distance-c.stopCm)));
-        status='Forward with obstacle stop';
+        status='Proportional obstacle approach';
     case 'follow'
+        % Fixed reaction mode. Distance selects direction ONLY, not magnitude.
+        % Speed and steering stay constant outside the symmetric deadband.
         e=s.distance-c.targetCm;
-        % Signed distance control: no obstacle cutoff in follow mode.
-        % A closer hand -> negative reference; a farther hand -> positive.
+        if abs(e)<=c.distanceDeadband || c.maxSpeed==0
+            status='Holding distance';
+        else
+            speed=sign(e)*c.maxSpeed;
+            steer=max(-c.maxSteer,min(c.maxSteer,c.followSteer));
+            if speed>0
+                status='Fixed reaction: forward';
+            else
+                status='Fixed reaction: backward';
+            end
+        end
+    case 'follow-proportional'
+        e=s.distance-c.targetCm;
+        % Prior V2 signed proportional distance control, preserved as an option.
         if abs(e)<=c.distanceDeadband || c.maxSpeed==0 || c.followKp==0
             status='Holding distance';
         else
@@ -45,9 +66,6 @@ switch mode
             done=true; status='Calibrate black and white first'; return
         end
         a=s.reflectance;
-        if ~isfinite(a) || a<0 || a>100
-            done=true; status='Invalid reflectance'; return
-        end
         e=2*(a-(c.black+c.white)/2)/(c.white-c.black);
         e=max(-1.5,min(1.5,e));
         if abs(e)>=0.9
